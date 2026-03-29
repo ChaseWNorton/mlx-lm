@@ -5,6 +5,7 @@ import io
 import json
 import threading
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import requests
@@ -20,6 +21,7 @@ class DummyModelProvider:
         self.model, self.tokenizer = load(HF_MODEL_PATH)
         self.model_key = (HF_MODEL_PATH, None)
         self.is_batchable = True
+        self._outlines_model = None
 
         # Add draft model support
         self.draft_model = None
@@ -60,6 +62,13 @@ class DummyModelProvider:
     def load(self, model, adapter=None, draft_model=None):
         assert model in ["default_model", "chat_model"]
         return self.model, self.tokenizer
+
+    def get_outlines_model(self):
+        if self._outlines_model is None:
+            import outlines
+
+            self._outlines_model = outlines.from_mlxlm(self.model, self.tokenizer)
+        return self._outlines_model
 
 
 class MockCache:
@@ -204,6 +213,94 @@ class TestServer(unittest.TestCase):
         response_body = response.text
         self.assertIn("id", response_body)
         self.assertIn("choices", response_body)
+
+    def test_handle_chat_completions_with_json_object_response_format(self):
+        url = f"http://localhost:{self.port}/v1/chat/completions"
+        chat_post_data = {
+            "model": "chat_model",
+            "max_tokens": 48,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": "Respond with a JSON object."},
+                {
+                    "role": "user",
+                    "content": "Give me a greeting and a number in JSON.",
+                },
+            ],
+            "response_format": {"type": "json_object"},
+        }
+
+        response = requests.post(url, json=chat_post_data)
+        self.assertEqual(response.status_code, 200)
+
+        response_body = json.loads(response.text)
+        content = response_body["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        self.assertIsInstance(parsed, dict)
+
+    def test_handle_chat_completions_with_json_schema_response_format(self):
+        url = f"http://localhost:{self.port}/v1/chat/completions"
+        chat_post_data = {
+            "model": "chat_model",
+            "max_tokens": 96,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": "What is 2 + 2?"},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "math_result",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "answer": {"type": "integer"},
+                            "explanation": {"type": "string"},
+                        },
+                        "required": ["answer", "explanation"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        }
+
+        response = requests.post(url, json=chat_post_data)
+        self.assertEqual(response.status_code, 200)
+
+        response_body = json.loads(response.text)
+        content = response_body["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        self.assertEqual(set(parsed), {"answer", "explanation"})
+        self.assertIsInstance(parsed["answer"], int)
+        self.assertIsInstance(parsed["explanation"], str)
+
+    def test_handle_chat_completions_without_outlines_returns_400(self):
+        url = f"http://localhost:{self.port}/v1/chat/completions"
+        chat_post_data = {
+            "model": "chat_model",
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": "Respond with a JSON object."},
+                {"role": "user", "content": "Say hello in JSON."},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+
+        with patch.object(
+            self.response_generator.model_provider,
+            "get_outlines_model",
+            side_effect=ImportError(
+                "JSON schema enforcement requires the `outlines` package. "
+                "Install with `pip install outlines`."
+            ),
+        ):
+            response = requests.post(url, json=chat_post_data)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("outlines", response.text)
 
     def test_handle_models(self):
         url = f"http://localhost:{self.port}/v1/models"

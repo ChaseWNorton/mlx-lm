@@ -1,6 +1,7 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import argparse
+import hashlib
 import json
 import logging
 import pickle
@@ -211,6 +212,7 @@ class GenerationArguments:
     top_logprobs: int
     seed: Optional[int]
     chat_template_kwargs: Optional[Dict[str, Any]]
+    response_format: Optional[Dict[str, Any]]
 
 
 @dataclass
@@ -222,6 +224,7 @@ class CompletionRequest:
     messages: List[Any]
     tools: Optional[List[Any]]
     role_mapping: Optional[Dict[str, Any]]
+    response_format: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -252,6 +255,85 @@ class Response:
     logprob: float
     finish_reason: Optional[str]
     top_tokens: Tuple[Dict[str, Any]]
+
+
+@dataclass
+class StructuredCompletion:
+    text: str
+    tokens: List[int]
+    finish_reason: Optional[str]
+
+
+_JSON_OBJECT_SCHEMA = {"type": "object"}
+_STRUCTURED_GENERATORS = {}
+
+
+def _import_outlines():
+    try:
+        import outlines
+    except ImportError as exc:
+        raise ImportError(
+            "JSON schema enforcement requires the `outlines` package. "
+            "Install with `pip install outlines`."
+        ) from exc
+    return outlines
+
+
+def _structured_response_format_type(response_format: Optional[Dict[str, Any]]):
+    if not response_format:
+        return "text"
+
+    response_type = response_format.get("type")
+    if response_type is None:
+        raise ValueError("response_format.type is required")
+    if response_type not in {"text", "json_object", "json_schema"}:
+        raise ValueError(
+            "response_format.type must be one of "
+            "'text', 'json_object', or 'json_schema'"
+        )
+    return response_type
+
+
+def _structured_schema_from_response_format(response_format: Dict[str, Any]) -> Dict[str, Any]:
+    response_type = _structured_response_format_type(response_format)
+    if response_type == "json_object":
+        return _JSON_OBJECT_SCHEMA
+    if response_type != "json_schema":
+        raise ValueError(
+            "Structured schema extraction requires response_format.type "
+            "to be 'json_object' or 'json_schema'"
+        )
+
+    schema_config = response_format.get("json_schema")
+    if not isinstance(schema_config, dict):
+        raise ValueError(
+            "response_format.json_schema must be an object when "
+            "response_format.type is 'json_schema'"
+        )
+
+    schema = schema_config.get("schema")
+    if not isinstance(schema, dict):
+        raise ValueError(
+            "response_format.json_schema.schema must be an object when "
+            "response_format.type is 'json_schema'"
+        )
+
+    return schema
+
+
+def _structured_generator_cache_key(
+    model_key: Tuple[str, Optional[str], Optional[str]],
+    response_format: Dict[str, Any],
+) -> Tuple[Tuple[str, Optional[str], Optional[str]], str]:
+    response_type = _structured_response_format_type(response_format)
+    if response_type == "json_object":
+        return model_key, "json_object"
+
+    schema = _structured_schema_from_response_format(response_format)
+    schema_key = hashlib.sha256(
+        json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return model_key, f"json_schema:{schema_key}"
 
 
 class TimeBudget:
@@ -302,6 +384,8 @@ class ModelProvider:
         self.model = None
         self.tokenizer = None
         self.draft_model = None
+        self._outlines_model = None
+        self._outlines_model_key = None
         self.is_batchable = False
 
         group = mx.distributed.init()
@@ -328,6 +412,8 @@ class ModelProvider:
         self.tokenizer = None
         self.model_key = None
         self.draft_model = None
+        self._outlines_model = None
+        self._outlines_model_key = None
 
         # Building tokenizer_config
         tokenizer_config = {
@@ -401,6 +487,17 @@ class ModelProvider:
             )
 
         return self.model, self.tokenizer
+
+    def get_outlines_model(self):
+        if self.model is None or self.tokenizer is None or self.model_key is None:
+            raise ValueError("The model must be loaded before creating an Outlines model")
+
+        if self._outlines_model_key != self.model_key:
+            outlines = _import_outlines()
+            self._outlines_model = outlines.from_mlxlm(self.model, self.tokenizer)
+            self._outlines_model_key = self.model_key
+
+        return self._outlines_model
 
 
 def _make_sampler(args, tokenizer):
@@ -571,8 +668,31 @@ class ResponseGenerator:
             return False
         if args.seed is not None:
             return False
+        if (
+            args.response_format is not None
+            and _structured_response_format_type(args.response_format) != "text"
+        ):
+            return False
 
         return True
+
+    def _get_structured_generator(self, response_format: Dict[str, Any]):
+        outlines_model = self.model_provider.get_outlines_model()
+        cache_key = _structured_generator_cache_key(
+            self.model_provider.model_key,
+            response_format,
+        )
+        generator = _STRUCTURED_GENERATORS.get(cache_key)
+        if generator is not None:
+            return generator
+
+        outlines = _import_outlines()
+        output_type = outlines.json_schema(
+            _structured_schema_from_response_format(response_format)
+        )
+        generator = outlines.Generator(outlines_model, output_type=output_type)
+        _STRUCTURED_GENERATORS[cache_key] = generator
+        return generator
 
     def _generate(self):
         current_model = None
@@ -705,7 +825,14 @@ class ResponseGenerator:
                         continue
 
                     if not self._is_batchable(args):
-                        self._serve_single((rqueue, request, args))
+                        if (
+                            args.response_format is not None
+                            and _structured_response_format_type(args.response_format)
+                            != "text"
+                        ):
+                            self._serve_structured((rqueue, request, args))
+                        else:
+                            self._serve_single((rqueue, request, args))
                         continue
 
                     current_model = args.model
@@ -890,6 +1017,99 @@ class ResponseGenerator:
         except Exception as e:
             rqueue.put(e)
 
+    def _serve_structured(self, request):
+        rqueue, request, args = request
+
+        def progress(tokens_processed, tokens_total):
+            rqueue.put((tokens_processed, tokens_total))
+
+        try:
+            model = self.model_provider.model
+            tokenizer = self.model_provider.tokenizer
+            if model is None or tokenizer is None:
+                raise ValueError("The model must be loaded before generation")
+            if args.response_format is None:
+                raise ValueError("Structured generation requires response_format")
+
+            prompt = self._tokenize(tokenizer, request, args)
+
+            ctx = GenerationContext(
+                has_tool_calling=tokenizer.has_tool_calling,
+                tool_call_start=tokenizer.tool_call_start,
+                tool_call_end=tokenizer.tool_call_end,
+                tool_parser=tokenizer.tool_parser,
+                has_thinking=tokenizer.has_thinking,
+                think_start_id=tokenizer.think_start_id,
+                think_end=tokenizer.think_end,
+                think_end_id=tokenizer.think_end_id,
+                eos_token_ids=tokenizer.eos_token_ids,
+                stop_token_sequences=[
+                    tokenizer.encode(stop_word, add_special_tokens=False)
+                    for stop_word in args.stop_words
+                ],
+                prompt=prompt,
+            )
+            rqueue.put(ctx)
+
+            if args.seed is not None:
+                mx.random.seed(args.seed)
+
+            self._log_cache_stats()
+            cache, rest = self.prompt_cache.fetch_nearest_cache(
+                self.model_provider.model_key, prompt
+            )
+            ctx.prompt_cache_count = len(prompt) - len(rest)
+            cache_key = prompt[:]
+            if cache is None:
+                cache = make_prompt_cache(model)
+
+            generator = self._get_structured_generator(args.response_format)
+            logits_processors = _make_logits_processors(args)
+            if generator.logits_processor is not None:
+                generator.logits_processor.reset()
+                logits_processors.append(generator.logits_processor)
+
+            text = ""
+            tokens = []
+            finish_reason = "length"
+            sampler = _make_sampler(args, tokenizer)
+
+            for gen in stream_generate(
+                model=model,
+                tokenizer=tokenizer,
+                prompt=rest,
+                max_tokens=args.max_tokens,
+                sampler=sampler,
+                logits_processors=logits_processors,
+                prompt_cache=cache,
+                prompt_progress_callback=progress,
+                prefill_step_size=self.cli_args.prefill_step_size,
+            ):
+                text += gen.text
+                tokens.append(gen.token)
+                cache_key.append(gen.token)
+
+                stop_condition = stopping_criteria(
+                    tokens,
+                    ctx.eos_token_ids,
+                    ctx.stop_token_sequences,
+                    args.stop_words,
+                )
+                if stop_condition.stop_met:
+                    finish_reason = "stop"
+                    tokens = tokens[: len(tokens) - stop_condition.trim_length]
+                    text = text[: len(text) - stop_condition.trim_text_length]
+                    break
+
+                if gen.finish_reason is not None:
+                    finish_reason = gen.finish_reason
+
+            self.prompt_cache.insert_cache(self.model_provider.model_key, cache_key, cache)
+            rqueue.put(StructuredCompletion(text=text, tokens=tokens, finish_reason=finish_reason))
+            rqueue.put(None)
+        except Exception as e:
+            rqueue.put(e)
+
     def generate(
         self,
         request: CompletionRequest,
@@ -1050,7 +1270,14 @@ class APIHandler(BaseHTTPRequestHandler):
         self.top_logprobs = self.body.get("top_logprobs", -1)
         self.seed = self.body.get("seed", None)
         self.chat_template_kwargs = self.body.get("chat_template_kwargs")
-        self.validate_model_parameters()
+        self.response_format = self.body.get("response_format")
+        try:
+            self.validate_model_parameters()
+        except ValueError as e:
+            self._set_completion_headers(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": str(e)}).encode())
+            return
 
         # Get stop sequences
         stop_words = self.body.get("stop")
@@ -1142,6 +1369,13 @@ class APIHandler(BaseHTTPRequestHandler):
             raise ValueError("adapter must be a string")
         if self.seed is not None and not isinstance(self.seed, int):
             raise ValueError("seed must be an integer")
+
+        if self.response_format is not None:
+            if not isinstance(self.response_format, dict):
+                raise ValueError("response_format must be an object")
+            _structured_response_format_type(self.response_format)
+            if self.response_format["type"] == "json_schema":
+                _structured_schema_from_response_format(self.response_format)
 
     def generate_response(
         self,
@@ -1290,6 +1524,7 @@ class APIHandler(BaseHTTPRequestHandler):
             top_logprobs=self.top_logprobs,
             seed=self.seed,
             chat_template_kwargs=self.chat_template_kwargs,
+            response_format=request.response_format,
         )
 
         # Create keepalive callback to send SSE comments during long prompt processing
@@ -1316,9 +1551,84 @@ class APIHandler(BaseHTTPRequestHandler):
                 progress_callback=keepalive_callback,
             )
         except Exception as e:
-            self._set_completion_headers(404)
+            status = 400 if isinstance(e, (ImportError, ValueError)) else 404
+            self._set_completion_headers(status)
             self.end_headers()
             self.wfile.write(json.dumps({"error": f"{e}"}).encode())
+            return
+
+        if request.response_format is not None and _structured_response_format_type(
+            request.response_format
+        ) != "text":
+            try:
+                structured = next(response)
+            except Exception as e:
+                status = 400 if isinstance(e, (ImportError, ValueError)) else 404
+                self._set_completion_headers(status)
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": f"{e}"}).encode())
+                return
+            except StopIteration:
+                self._set_completion_headers(500)
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {"error": "Structured generation completed without a response"}
+                    ).encode()
+                )
+                return
+
+            if not isinstance(structured, StructuredCompletion):
+                self._set_completion_headers(500)
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {"error": "Structured generation returned an invalid payload"}
+                    ).encode()
+                )
+                return
+
+            if self.stream:
+                self._set_stream_headers(200)
+                self.end_headers()
+                response_payload = self.generate_response(
+                    structured.text,
+                    structured.finish_reason,
+                )
+                self.wfile.write(
+                    f"data: {json.dumps(response_payload)}\n\n".encode()
+                )
+                self.wfile.flush()
+                if (
+                    self.stream_options is not None
+                    and self.stream_options["include_usage"]
+                ):
+                    response_payload = self.completion_usage_response(
+                        len(ctx.prompt),
+                        len(structured.tokens),
+                        ctx.prompt_cache_count,
+                    )
+                    self.wfile.write(
+                        f"data: {json.dumps(response_payload)}\n\n".encode()
+                    )
+                    self.wfile.flush()
+                self.wfile.write("data: [DONE]\n\n".encode())
+                self.wfile.flush()
+            else:
+                self._set_completion_headers(200)
+                response_payload = self.generate_response(
+                    structured.text,
+                    structured.finish_reason,
+                    len(ctx.prompt),
+                    len(structured.tokens),
+                    ctx.prompt_cache_count,
+                    tokens=structured.tokens,
+                )
+                response_json = json.dumps(response_payload).encode()
+                self.send_header("Content-Length", str(len(response_json)))
+                self.end_headers()
+                self.wfile.write(response_json)
+                self.wfile.flush()
             return
 
         # Prepare the headers
@@ -1554,6 +1864,7 @@ class APIHandler(BaseHTTPRequestHandler):
             body["messages"],
             body.get("tools") or None,
             body.get("role_mapping"),
+            body.get("response_format"),
         )
 
     def handle_text_completions(self) -> CompletionRequest:
@@ -1573,6 +1884,7 @@ class APIHandler(BaseHTTPRequestHandler):
             [],
             None,
             None,
+            self.body.get("response_format"),
         )
 
     def do_GET(self):
